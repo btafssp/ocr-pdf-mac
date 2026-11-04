@@ -296,17 +296,37 @@ if [[ "${1:-}" == __sheet ]]; then
   # only image downsampled, later, to the output DPI.
   render_dpi=$DPI
   kraken_flag=()
+  # graywhite: Ghostscript enlarges a scan image by repeating pixels. A
+  # 200 dpi scan drawn at 300 dpi gets every other pixel row and column
+  # doubled, so stems and gaps change width (Kraken read DELLA as DELIA,
+  # ran IN INDIANA together and split Exc.mus). When the page's scan is
+  # coarser than the target, render it at its own resolution and enlarge
+  # with Lanczos, so cleaning and Kraken get a smooth 300 dpi grid.
+  render_gray() {   # render_gray DPI OUT.png
+    local want=$1 out=$2 native
+    if [[ "$MODE" == graywhite ]]; then
+      native=$(with_timeout 60 "$PY" "$WORK/scanres.py" "$IN_PDF" $n $want 2>>"$LOG")
+      if [[ -n "$native" && "$native" != 0 ]]; then
+        with_timeout 180 $GS -dSAFER -dBATCH -dNOPAUSE -dQUIET -sDEVICE=pnggray \
+            -r"$native" -dFirstPage=$n -dLastPage=$n -o "$out.native.png" "$IN_PDF" </dev/null \
+          && with_timeout 120 "$PY" "$WORK/scanres.py" --enlarge "$out.native.png" "$out" "$IN_PDF" $n $want 2>>"$LOG" \
+          && { rm -f "$out.native.png"; return 0; }
+        rm -f "$out.native.png"
+        log "sheet $n: native-resolution render failed; using Ghostscript at $want dpi"
+      fi
+    fi
+    with_timeout 180 $GS -dSAFER -dBATCH -dNOPAUSE -dQUIET -sDEVICE=pnggray \
+        -r"$want" -dFirstPage=$n -dLastPage=$n -o "$out" "$IN_PDF" </dev/null
+  }
   if [[ "$MODE" == graywhite ]]; then
     render_dpi=$PROCESS_DPI
     if [[ "$OCR_DPI" != "$PROCESS_DPI" ]]; then
-      with_timeout 180 $GS -dSAFER -dBATCH -dNOPAUSE -dQUIET -sDEVICE=pnggray \
-          -r"$OCR_DPI" -dFirstPage=$n -dLastPage=$n -o "$WORK/gray/$tag-1.png" "$IN_PDF" </dev/null \
+      render_gray "$OCR_DPI" "$WORK/gray/$tag-1.png" \
         || fail "Ghostscript failed or timed out rendering page $n for OCR"
       kraken_flag=(reuse)
     fi
   fi
-  with_timeout 180 $GS -dSAFER -dBATCH -dNOPAUSE -dQUIET -sDEVICE=pnggray \
-      -r"$render_dpi" -dFirstPage=$n -dLastPage=$n -o "$tmp/sheet.png" "$IN_PDF" </dev/null \
+  render_gray "$render_dpi" "$tmp/sheet.png" \
     || fail "Ghostscript failed or timed out rendering page $n"
 
   # graywhite: do not run unpaper. Its mask and border steps recrop and shift
@@ -925,8 +945,91 @@ if not fontsubset.tighten(doc):
 # dictionary; on a full page that was most of the non-image bytes.
 for page in doc:
     page.clean_contents()
+import re
+NUM = re.compile(rb'(?<![<\w/.])-?\d*\.\d+')
+def _num(m):
+    t = (b'%.3f' % float(m.group())).rstrip(b'0').rstrip(b'.')
+    return b'0' if t in (b'', b'-0') else t
+def tidy(doc):
+    """Smaller invisible text layer: one font name per face, 3 decimals,
+    no line widths (render mode 3 draws nothing), no repeated Tf, and
+    DeviceGray instead of a grey ICC profile on JPEG pages."""
+    for page in doc:
+        res = doc.xref_get_key(page.xref, "Resources")
+        rx = int(res[1].split()[0]) if res[0] == "xref" else page.xref
+        rk = "" if res[0] == "xref" else "Resources/"
+        fonts = {}
+        for f in page.get_fonts(full=True):
+            fonts.setdefault(f[0], []).append(f[4])
+        rename = {}
+        for fx, names in fonts.items():
+            keep = sorted(names, key=lambda n: (len(n), n))[0]
+            for n in names:
+                rename[n.encode()] = keep.encode()
+                if n != keep:
+                    doc.xref_set_key(rx, rk + "Font/" + n, "null")
+        for cx in page.get_contents():
+            s = doc.xref_stream(cx)
+            if rename:
+                s = re.sub(rb'/(F\d+)(?=[\s\d])', lambda m: b'/' + rename.get(m.group(1), m.group(1)), s)
+            s = NUM.sub(_num, s)
+            s = re.sub(rb'\s[\d.]+ w(?=[\s])', b'', s)
+            # a Tf equal to the one in force inside the same BT is a no-op
+            out, cur = [], None
+            for tok in re.split(rb'(BT|/F\d+ [\d.]+ Tf)', s):
+                if tok == b'BT':
+                    cur = None
+                elif tok.endswith(b'Tf'):
+                    if tok == cur:
+                        continue
+                    cur = tok
+                out.append(tok)
+            doc.update_stream(cx, b''.join(out))
+        for img in page.get_images(full=True):
+            x = img[0]
+            if img[8] == "DCTDecode" and img[5] == "ICCBased":
+                # a plain grey JPEG (one channel): its ICC is the default grey
+                if doc.extract_image(x).get("colorspace") == 1:
+                    doc.xref_set_key(x, "ColorSpace", "/DeviceGray")
+# TextWriter names the same face once per line (F0..F64) and writes
+# 8-digit coordinates; with the grey ICC profile that was about 5 KB.
+tidy(doc)
 doc.save(out, garbage=4, deflate=True, deflate_fonts=True)
 print(len(imgs))
+PY
+
+# --- scanres.py: graywhite, a scan's own resolution ------------------------
+#   scanres.py PDF N WANT             -> native dpi if below WANT, else 0
+#   scanres.py --enlarge IN OUT PDF N WANT  -> Lanczos IN to the WANT grid
+cat >"$WORK/scanres.py" <<'PY'
+import sys, math
+import pymupdf
+def target(page, want):
+    # Ghostscript's page size at WANT dpi (the /Rotate is applied).
+    r = page.rect
+    return int(round(r.width * want / 72.0)), int(round(r.height * want / 72.0))
+if sys.argv[1] == "--enlarge":
+    from PIL import Image
+    src, dst, pdf, n, want = sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5]), int(sys.argv[6])
+    page = pymupdf.open(pdf)[n - 1]
+    im = Image.open(src).convert("L")
+    im.resize(target(page, want), Image.Resampling.LANCZOS).save(dst, "PNG", dpi=(want, want))
+    sys.exit(0)
+pdf, n, want = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+page = pymupdf.open(pdf)[n - 1]
+best = None
+for info in page.get_image_info():
+    x0, y0, x1, y1 = info["bbox"]
+    bw, bh = abs(x1 - x0), abs(y1 - y0)
+    area = bw * bh
+    # only a scan: one image covering most of the page
+    if area < 0.6 * page.rect.width * page.rect.height or not info["width"]:
+        continue
+    dpi = math.sqrt(info["width"] * info["height"] / area) * 72.0   # rotation-proof
+    if best is None or area > best[0]:
+        best = (area, dpi)
+native = int(round(best[1])) if best else 0
+print(native if 100 <= native < want * 0.95 else 0)
 PY
 
 # --- verify.py: final page count + amount of text ---------------------------
