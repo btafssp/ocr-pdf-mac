@@ -290,43 +290,20 @@ if [[ "${1:-}" == __sheet ]]; then
   mkdir -p "$tmp"
   fail() { print -r -- "$*" >"$WORK/fail/$tag"; log "sheet $n: $*"; rm -rf "$tmp"; exit 1; }
 
-  # graywhite renders once, at PROCESS_DPI. Cleaning stays on that
-  # raster. Kraken reads it too when OCR_DPI matches (the default, 300).
-  # A different OCR_DPI is a second plain-grey render. The JPEG is the
-  # only image downsampled, later, to the output DPI.
-  render_dpi=$DPI
-  kraken_flag=()
-  # graywhite: Ghostscript enlarges a scan image by repeating pixels. A
-  # 200 dpi scan drawn at 300 dpi gets every other pixel row and column
-  # doubled, so stems and gaps change width (Kraken read DELLA as DELIA,
-  # ran IN INDIANA together and split Exc.mus). When the page's scan is
-  # coarser than the target, render it at its own resolution and enlarge
-  # with Lanczos, so cleaning and Kraken get a smooth 300 dpi grid.
-  render_gray() {   # render_gray DPI OUT.png
-    local want=$1 out=$2 native
-    if [[ "$MODE" == graywhite ]]; then
-      native=$(with_timeout 60 "$PY" "$WORK/scanres.py" "$IN_PDF" $n $want 2>>"$LOG")
-      if [[ -n "$native" && "$native" != 0 ]]; then
-        with_timeout 180 $GS -dSAFER -dBATCH -dNOPAUSE -dQUIET -sDEVICE=pnggray \
-            -r"$native" -dFirstPage=$n -dLastPage=$n -o "$out.native.png" "$IN_PDF" </dev/null \
-          && with_timeout 120 "$PY" "$WORK/scanres.py" --enlarge "$out.native.png" "$out" "$IN_PDF" $n $want 2>>"$LOG" \
-          && { rm -f "$out.native.png"; return 0; }
-        rm -f "$out.native.png"
-        log "sheet $n: native-resolution render failed; using Ghostscript at $want dpi"
-      fi
-    fi
-    with_timeout 180 $GS -dSAFER -dBATCH -dNOPAUSE -dQUIET -sDEVICE=pnggray \
-        -r"$want" -dFirstPage=$n -dLastPage=$n -o "$out" "$IN_PDF" </dev/null
-  }
-  if [[ "$MODE" == graywhite ]]; then
-    render_dpi=$PROCESS_DPI
-    if [[ "$OCR_DPI" != "$PROCESS_DPI" ]]; then
-      render_gray "$OCR_DPI" "$WORK/gray/$tag-1.png" \
-        || fail "Ghostscript failed or timed out rendering page $n for OCR"
-      kraken_flag=(reuse)
-    fi
+  # Every mode works at the scan's own resolution: no enlarging. A
+  # 200 dpi scan is rendered, cleaned and read by Kraken at 200 dpi.
+  # The saved image is min(native, DPI): it is only ever reduced, at the
+  # end. A page with no scan image keeps the old fixed resolutions.
+  native=$(with_timeout 60 "$PY" "$WORK/scanres.py" "$IN_PDF" $n 2>>"$LOG")
+  if [[ -n "$native" && "$native" != 0 ]]; then
+    proc_dpi=$native
+    out_dpi=$(( native < DPI ? native : DPI ))
+  else
+    proc_dpi=$DPI; out_dpi=$DPI
+    [[ "$MODE" == graywhite ]] && proc_dpi=$PROCESS_DPI
   fi
-  render_gray "$render_dpi" "$tmp/sheet.png" \
+  with_timeout 180 $GS -dSAFER -dBATCH -dNOPAUSE -dQUIET -sDEVICE=pnggray \
+      -r"$proc_dpi" -dFirstPage=$n -dLastPage=$n -o "$tmp/sheet.png" "$IN_PDF" </dev/null \
     || fail "Ghostscript failed or timed out rendering page $n"
 
   # graywhite: do not run unpaper. Its mask and border steps recrop and shift
@@ -334,8 +311,8 @@ if [[ "${1:-}" == __sheet ]]; then
   # only. Kraken's grey is the uncleaned OCR_DPI render (300 by default).
   if [[ "$MODE" == graywhite ]]; then
     with_timeout 180 "$PY" "$WORK/topage.py" "$tmp/sheet.png" "$WORK/pages/$tag-1" \
-        "$WORK/gray/$tag-1.png" "$MODE" "$BW_THRESHOLD" "$JPEG_QUALITY" "$DPI" \
-        "$SHARPEN" "$PROCESS_DPI" ${kraken_flag:-} </dev/null \
+        "$WORK/gray/$tag-1.png" "$MODE" "$BW_THRESHOLD" "$JPEG_QUALITY" "$out_dpi" \
+        "$SHARPEN" "$proc_dpi" </dev/null \
       || fail "image cleanup (Pillow) failed on page $n"
     rm -rf "$tmp"
     : >"$WORK/done/$tag"
@@ -358,7 +335,7 @@ if [[ "${1:-}" == __sheet ]]; then
   else
     layout=(--layout single); outs=("$tmp/half-1.pgm")
   fi
-  with_timeout 180 $UNPAPER --overwrite --dpi "$DPI" $layout $bf \
+  with_timeout 180 $UNPAPER --overwrite --dpi "$proc_dpi" $layout $bf \
       "$tmp/sheet.png" $outs </dev/null >"$tmp/unpaper.log" 2>&1 \
     || fail "unpaper failed or timed out on page $n"
 
@@ -367,8 +344,8 @@ if [[ "${1:-}" == __sheet ]]; then
   for f in $halves; do
     k=${${f:t:r}#half-}
     with_timeout 180 "$PY" "$WORK/topage.py" "$f" "$WORK/pages/$tag-$k" \
-        "$WORK/gray/$tag-$k.png" "$MODE" "$BW_THRESHOLD" "$JPEG_QUALITY" "$DPI" \
-        "$SHARPEN" </dev/null \
+        "$WORK/gray/$tag-$k.png" "$MODE" "$BW_THRESHOLD" "$JPEG_QUALITY" "$out_dpi" \
+        "$SHARPEN" "$proc_dpi" </dev/null \
       || fail "image cleanup (Pillow) failed on page $n"
   done
   rm -rf "$tmp"
@@ -444,8 +421,7 @@ def sharpen_type(im, amount):
 im = Image.open(src).convert("L")
 # "reuse": the shell already wrote Kraken's grey at OCR_DPI.
 # Otherwise Kraken reads this render (same grid as the opened image).
-if not (len(sys.argv) > 10 and sys.argv[10] == "reuse"):
-    im.save(gray, format="PNG", dpi=(process_dpi, process_dpi))
+im.save(gray, format="PNG", dpi=(process_dpi, process_dpi))
 
 def to_output(image, src_dpi, out_dpi):
     if src_dpi == out_dpi:
@@ -453,6 +429,10 @@ def to_output(image, src_dpi, out_dpi):
     ow = max(1, int(round(image.width * out_dpi / src_dpi)))
     oh = max(1, int(round(image.height * out_dpi / src_dpi)))
     return image.resize((ow, oh), Image.Resampling.LANCZOS)
+# Kraken read the full-resolution grey above. The saved image is reduced
+# only here, at the end (graywhite reduces after flattening, below).
+if mode != "graywhite":
+    im = to_output(im, process_dpi, dpi)
 if mode == "gray":
     ImageOps.autocontrast(im, cutoff=1).save(dst + ".jpg", "JPEG", quality=q, optimize=True, dpi=res)
 elif mode == "dither":
@@ -877,7 +857,7 @@ cat >"$WORK/altolayer.py" <<'PY'
 import sys, glob, os
 import xml.etree.ElementTree as ET
 import pymupdf
-pagedir, altodir, out, dpi = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4])
+pagedir, altodir, out, dpi0 = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4])
 glyphless = sys.argv[5] if len(sys.argv) > 5 else ""   # invisible-text font, if present
 # Kraken's pixels, when the render is finer than the JPEG. Empty: same grid.
 graydir = sys.argv[6] if len(sys.argv) > 6 else ""
@@ -889,6 +869,8 @@ imgs = sorted(p for p in glob.glob(os.path.join(pagedir, "*"))
 for img in imgs:
     pix = pymupdf.Pixmap(img)
     iw, ih = pix.width, pix.height
+    # each page image carries its own resolution (native or reduced)
+    dpi = float(pix.xres) if pix.xres and pix.xres > 1 else dpi0
     pix = None
     # ALTO is in the grey render's pixels (OCR_DPI). The JPEG may be a
     # smaller grid (output DPI). Scale each axis by the real pixel ratio,
@@ -999,23 +981,11 @@ print(len(imgs))
 PY
 
 # --- scanres.py: graywhite, a scan's own resolution ------------------------
-#   scanres.py PDF N WANT             -> native dpi if below WANT, else 0
-#   scanres.py --enlarge IN OUT PDF N WANT  -> Lanczos IN to the WANT grid
+#   scanres.py PDF N  -> the scan image's native dpi, or 0 (no scan image)
 cat >"$WORK/scanres.py" <<'PY'
 import sys, math
 import pymupdf
-def target(page, want):
-    # Ghostscript's page size at WANT dpi (the /Rotate is applied).
-    r = page.rect
-    return int(round(r.width * want / 72.0)), int(round(r.height * want / 72.0))
-if sys.argv[1] == "--enlarge":
-    from PIL import Image
-    src, dst, pdf, n, want = sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5]), int(sys.argv[6])
-    page = pymupdf.open(pdf)[n - 1]
-    im = Image.open(src).convert("L")
-    im.resize(target(page, want), Image.Resampling.LANCZOS).save(dst, "PNG", dpi=(want, want))
-    sys.exit(0)
-pdf, n, want = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+pdf, n = sys.argv[1], int(sys.argv[2])
 page = pymupdf.open(pdf)[n - 1]
 best = None
 for info in page.get_image_info():
@@ -1029,7 +999,7 @@ for info in page.get_image_info():
     if best is None or area > best[0]:
         best = (area, dpi)
 native = int(round(best[1])) if best else 0
-print(native if 100 <= native < want * 0.95 else 0)
+print(native if 100 <= native <= 1200 else 0)
 PY
 
 # --- verify.py: final page count + amount of text ---------------------------
