@@ -400,6 +400,10 @@ if len(sys.argv) > 9:
     except ValueError:
         process_dpi = dpi
 res = (dpi, dpi)
+import os
+# spectre: SMOOTH_BW_DPI>0 saves smooth black and white at that dpi
+smooth_dpi = int(os.environ.get("SMOOTH_BW_DPI", "0") or 0)
+smooth_thr = int(os.environ.get("SMOOTH_BW_CUT", "175") or 175)
 MAX_BLACK = 0.40   # spectre: a page blacker than this is treated as bad
 
 def sharpen_type(im, amount):
@@ -431,13 +435,36 @@ def to_output(image, src_dpi, out_dpi):
     return image.resize((ow, oh), Image.Resampling.LANCZOS)
 # Kraken read the full-resolution grey above. The saved image is reduced
 # only here, at the end (graywhite reduces after flattening, below).
-if mode != "graywhite":
+if mode != "graywhite" and not (mode == "spectre" and smooth_dpi > 0):
     im = to_output(im, process_dpi, dpi)
 if mode == "gray":
     ImageOps.autocontrast(im, cutoff=1).save(dst + ".jpg", "JPEG", quality=q, optimize=True, dpi=res)
 elif mode == "dither":
     ImageOps.autocontrast(im, cutoff=1).convert("1", dither=Image.Dither.FLOYDSTEINBERG).save(
         dst + ".png", "PNG", optimize=True, dpi=res)
+elif mode == "spectre" and smooth_dpi > 0:
+    # ScanTailor-style black and white: flatten the lighting on the native
+    # grey, enlarge it smoothly (bicubic plus a slight blur), then cut. The
+    # edges come from the grey ramp, so type is solid and smooth instead of
+    # the stair-stepped 200 dpi cut. Kraken still read the native grey.
+    import numpy as np
+    g = Image.open(src).convert("L")
+    a = np.asarray(g, np.float32)
+    f = max(1, process_dpi // 40)
+    bg_im = g.resize((max(1, g.width // f), max(1, g.height // f)), Image.BILINEAR)
+    bg_im = bg_im.filter(ImageFilter.MaxFilter(7)).filter(ImageFilter.GaussianBlur(8))
+    bg = np.asarray(bg_im.resize(g.size, Image.BILINEAR), np.float32)
+    r = np.clip(a / np.maximum(bg, 1), 0, 1)
+    flat = Image.fromarray((np.clip((r - 0.30) / (0.85 - 0.30), 0, 1) * 255 + 0.5).astype(np.uint8))
+    k = smooth_dpi / float(process_dpi)
+    up = flat.resize((max(1, round(flat.width * k)), max(1, round(flat.height * k))), Image.Resampling.BICUBIC)
+    up = up.filter(ImageFilter.GaussianBlur(0.35 * k))
+    bw = up.point(lambda p: 255 if p > smooth_thr else 0)
+    black = bw.histogram()[0] / float(bw.width * bw.height or 1)
+    if black > MAX_BLACK:
+        with open(dst + ".dark", "w") as fh:
+            fh.write(f"smooth cut {smooth_thr}, black {black:.0%}\n")
+    bw.convert("1").save(dst + ".tif", "TIFF", compression="tiff_lzw", dpi=(smooth_dpi, smooth_dpi))
 elif mode == "spectre":
     # Spectre-like B&W: autocontrast, Otsu threshold (+12 so thin type stays
     # black), morphological open/close. No illumination flattening (it washed
@@ -1241,6 +1268,7 @@ process_one() {
   notify "Starting: $sheets page(s), languages $langs" "$BASE"
 
   # --- 2. rasterize + clean, all sheets in parallel ---
+  export SMOOTH_BW_DPI="${SMOOTH_BW_DPI:-0}" SMOOTH_BW_CUT="${SMOOTH_BW_CUT:-175}"
   export IN_PDF="$pdf" WORK DPI PROCESS_DPI OCR_DPI MODE SPLIT BLACKFILTER BW_THRESHOLD JPEG_QUALITY SHARPEN LOG
   seq 1 $sheets | with_timeout 86400 /usr/bin/xargs -P $NCPU -n 1 "$SELF" __sheet 2>>"$LOG" &
   watch_progress "Cleaning page images" "$WORK/done" '*' $sheets $PAGE_TIMEOUT $!
