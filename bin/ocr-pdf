@@ -43,7 +43,11 @@
 #   Automator:  MODE=spectre "/opt/homebrew/bin/ocr-pdf" "$@"
 #
 # Environment:
-#   MODE=bw|dither|gray|spectre|graywhite
+#   MODE=bw|dither|gray|spectre|graywhite|stgray
+#                                stgray = ScanTailor-like grey JPEG (q85):
+#                                split, borders cleared, even lighting.
+#   FINAL_DPI=300                opt-in: enlarge the saved image only, after
+#                                OCR at native dpi (default off)
 #                                default bw
 #                                spectre = 300 dpi Otsu B&W, TIFF, then JBIG2
 #                                graywhite = white paper, grey type, greyscale
@@ -150,7 +154,7 @@ fi
 # ---- settings ---------------------------------------------------------------
 MODE="${MODE:-bw}"
 # graywhite output is 260 dpi. The render is finer; see PROCESS_DPI.
-if [[ "$MODE" == spectre ]]; then
+if [[ "$MODE" == spectre || "$MODE" == stgray ]]; then
   DPI="${SPECTRE_DPI:-300}"
 elif [[ "$MODE" == graywhite ]]; then
   DPI="${DPI:-260}"
@@ -172,6 +176,8 @@ NO_UI="${NO_UI:-0}"
 # An explicit JPEG_QUALITY or SHARPEN still wins.
 if [[ "$MODE" == graywhite ]]; then
   JPEG_QUALITY="${JPEG_QUALITY:-55}"
+elif [[ "$MODE" == stgray ]]; then
+  JPEG_QUALITY="${JPEG_QUALITY:-85}"
 else
   JPEG_QUALITY="${JPEG_QUALITY:-32}"
 fi
@@ -298,6 +304,9 @@ if [[ "${1:-}" == __sheet ]]; then
   if [[ -n "$native" && "$native" != 0 ]]; then
     proc_dpi=$native
     out_dpi=$(( native < DPI ? native : DPI ))
+    # FINAL_DPI (opt-in): enlarge only the saved image, after cleaning and
+    # OCR at native resolution (ScanTailor exports at 300 this way).
+    (( ${FINAL_DPI:-0} > out_dpi )) && out_dpi=$FINAL_DPI
   else
     proc_dpi=$DPI; out_dpi=$DPI
     [[ "$MODE" == graywhite ]] && proc_dpi=$PROCESS_DPI
@@ -435,7 +444,7 @@ def to_output(image, src_dpi, out_dpi):
     return image.resize((ow, oh), Image.Resampling.LANCZOS)
 # Kraken read the full-resolution grey above. The saved image is reduced
 # only here, at the end (graywhite reduces after flattening, below).
-if mode != "graywhite" and not (mode == "spectre" and smooth_dpi > 0):
+if mode not in ("graywhite", "stgray") and not (mode == "spectre" and smooth_dpi > 0):
     im = to_output(im, process_dpi, dpi)
 if mode == "gray":
     ImageOps.autocontrast(im, cutoff=1).save(dst + ".jpg", "JPEG", quality=q, optimize=True, dpi=res)
@@ -507,6 +516,27 @@ elif mode == "spectre":
         with open(dst + ".dark", "w") as fh:
             fh.write(note + "\n")
     bw.convert("1").save(dst + ".tif", "TIFF", compression="tiff_lzw", dpi=res)
+elif mode == "stgray":
+    # ScanTailor-like grey: unpaper has split the spread and cleared the
+    # borders. Even out the lighting at native resolution, paper to white,
+    # type kept as smooth grey, then (only at the end) resize to dpi.
+    import numpy as np
+    g = Image.open(src).convert("L")
+    a = np.asarray(g, np.float32)
+    f = max(1, process_dpi // 40)
+    sw, sh = max(1, g.width // f), max(1, g.height // f)
+    bg_im = g.resize((sw, sh), Image.BILINEAR)
+    if sw >= 7 and sh >= 7:
+        bg_im = bg_im.filter(ImageFilter.MaxFilter(7))
+    bg_im = bg_im.filter(ImageFilter.GaussianBlur(6))
+    bg = np.asarray(bg_im.resize(g.size, Image.BILINEAR), np.float32)
+    r = np.clip(a / np.maximum(bg, 1), 0, 1.5)
+    white = float(os.environ.get("ST_WHITE", "0.86")); blk = float(os.environ.get("ST_BLACK", "0.18"))
+    gam = float(os.environ.get("ST_GAMMA", "1.15"))
+    t = np.clip((r - blk) / (white - blk), 0, 1) ** gam
+    out = Image.fromarray((t * 255 + 0.5).astype(np.uint8))
+    out = to_output(out, process_dpi, dpi)
+    out.save(dst + ".jpg", "JPEG", quality=q, optimize=True, dpi=res)
 elif mode == "graywhite":
     # White paper, grey type, light seal. Flatten at the render resolution
     # (PROCESS_DPI), with no blur, then Lanczos down to the output DPI.
@@ -1385,7 +1415,7 @@ process_one() {
 usage() {
   print -u2 -- "Usage: ${SELF:t} [--version] [--no-blackfilter] [--keep-alto] [--force] file.pdf|folder ...
 
-MODE=bw|dither|gray|spectre|graywhite   (default bw)
+MODE=bw|dither|gray|spectre|graywhite|stgray   (default bw)
   bw         black and white PNG. BW_THRESHOLD is the cutoff (default 165).
   dither     Floyd-Steinberg black and white PNG.
   gray       greyscale JPEG. JPEG_QUALITY (default 32).
@@ -1436,7 +1466,7 @@ done
   || { alert "OCR PDF: missing Python module" "$PY needs Pillow and PyMuPDF:  $PY -m pip install pillow pymupdf"; exit 1; }
 "$PY" -c 'import fontTools' 2>/dev/null \
   || log "WARNING: fonttools is not installed in the Kraken venv; the text font stays larger. Re-run ocr-pdf-setup."
-if [[ "$MODE" == graywhite ]]; then
+if [[ "$MODE" == (graywhite|stgray) ]]; then
   "$PY" -c 'import numpy' 2>/dev/null \
     || { alert "OCR PDF: missing Python module" "$PY needs numpy for MODE=graywhite. It ships in the Kraken venv."; exit 1; }
 fi
