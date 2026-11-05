@@ -412,7 +412,7 @@ res = (dpi, dpi)
 import os
 # spectre: SMOOTH_BW_DPI>0 saves smooth black and white at that dpi
 smooth_dpi = int(os.environ.get("SMOOTH_BW_DPI", "0") or 0)
-smooth_thr = int(os.environ.get("SMOOTH_BW_CUT", "175") or 175)
+smooth_thr = int(os.environ.get("SMOOTH_BW_CUT", "140") or 140)
 MAX_BLACK = 0.40   # spectre: a page blacker than this is treated as bad
 
 def sharpen_type(im, amount):
@@ -1300,7 +1300,9 @@ process_one() {
   notify "Starting: $sheets page(s), languages $langs" "$BASE"
 
   # --- 2. rasterize + clean, all sheets in parallel ---
-  export SMOOTH_BW_DPI="${SMOOTH_BW_DPI:-0}" SMOOTH_BW_CUT="${SMOOTH_BW_CUT:-175}"
+  # spectre defaults: smooth B&W saved at 300 dpi, cut 140 (cleaning + OCR stay at native dpi)
+  if [[ $MODE == spectre ]]; then SMOOTH_BW_DPI="${SMOOTH_BW_DPI:-300}"; fi
+  export SMOOTH_BW_DPI="${SMOOTH_BW_DPI:-0}" SMOOTH_BW_CUT="${SMOOTH_BW_CUT:-140}"
   export IN_PDF="$pdf" WORK DPI PROCESS_DPI OCR_DPI MODE SPLIT BLACKFILTER BW_THRESHOLD JPEG_QUALITY SHARPEN LOG
   seq 1 $sheets | with_timeout 86400 /usr/bin/xargs -P $NCPU -n 1 "$SELF" __sheet 2>>"$LOG" &
   watch_progress "Cleaning page images" "$WORK/done" '*' $sheets $PAGE_TIMEOUT $!
