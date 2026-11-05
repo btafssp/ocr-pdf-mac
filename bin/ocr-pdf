@@ -7,7 +7,7 @@
 # Rewritten 2026-10-24 (Kraken only; Tesseract removed).
 #
 #   original.pdf              left untouched
-#   original_lat+ita.pdf      new file next to it (name = chosen languages)
+#   original.pdf              replaced in place, same name (Zotero links keep working)
 #
 # Pipeline, per input PDF:
 #   0. checks: tools present, PDF readable, and NOT already a born-digital
@@ -59,7 +59,7 @@
 #                                is not the OCR grid.
 #   SPLIT=auto|always|never      auto: page wider than 1.25:1 = 2-up spread
 #   BLACKFILTER=on|off           unpaper black-border filter (off for faint print)
-#   OCR_LANGS=lat+ita            skip the picker (languages only name the file;
+#   OCR_LANGS=lat+ita            skip the picker (languages for the recognizer;
 #                                CATMuS-Print is multilingual)
 #   KEEP_ALTO=1                  keep ALTO XML in <output>_alto/
 #   OUTPUT_TYPE=pdf|pdfa         default pdf
@@ -71,7 +71,7 @@
 #   PAGE_TIMEOUT=240             seconds without progress before giving up
 #   NO_UI=1                      no notifications / dialogs (testing, Terminal)
 #   OCR_PDF_ANSWER=yes|no        answer the 'OCR it anyway?' question (testing)
-#   KEEP_ORIGINAL=1              do not move the original to the Trash after OCR
+#   KEEP_ORIGINAL=1              keep the original beside it as "name (original).pdf"
 #   OCR_PDF_TRASH_CMD="cmd"      command used instead of /usr/bin/trash (testing)
 #   (several files / a folder = one batch: one language and one Yes/No question)
 #   JPEG_QUALITY=32              gray JPEG and ocrmypdf (graywhite default: 55)
@@ -1263,8 +1263,10 @@ process_one() {
   local langs; langs=$(pick_langs "$BASE")
   [[ "$langs" == CANCEL ]] && { log "cancelled at language picker"; return 0; }
   [[ -n "$langs" ]] || langs=lat
-  local out="${pdf:h}/${${pdf:t}%.(#i)pdf}_${langs}.pdf"
-  log "languages: $langs -> ${out:t}"
+  # Written to a hidden temp file in the same folder; the main loop then puts
+  # it at the original path, so the file name never changes (Zotero links).
+  local out="${pdf:h}/.${pdf:t:r}.ocr-tmp.pdf"
+  log "languages: $langs"
   notify "Starting: $sheets page(s), languages $langs" "$BASE"
 
   # --- 2. rasterize + clean, all sheets in parallel ---
@@ -1353,13 +1355,13 @@ process_one() {
     log "WARNING: more than half the pages came back empty ($vempty of $npages) for $BASE"
   fi
   mv -f "$final" "$out" || { alert "OCR PDF: failed" "Could not write $out"; return 1; }
-  if [[ "$KEEP_ALTO" == 1 ]]; then rm -rf "${out%.pdf}_alto"; cp -R "$WORK/alto" "${out%.pdf}_alto"; fi
+  if [[ "$KEEP_ALTO" == 1 ]]; then rm -rf "${pdf:r}_alto"; cp -R "$WORK/alto" "${pdf:r}_alto"; fi
 
   local took=$(elapsed $((EPOCHSECONDS - t0))) size=$(du -h "$out" | cut -f1)
   local note=""; (( ${#missing} )) && note=" — ${#missing} page(s) without text"
   (( half_empty )) && note+=" — more than half the pages are empty ($vempty of $npages)"
   log "DONE $out: $vp pages, $vchars chars, $vempty near-empty pages, $size, $took$note"
-  notify "Done: ${out:t} ($vp pages, $took)$note" "$BASE"
+  notify "Done: $BASE ($vp pages, $took)$note" "$BASE"
   if (( half_empty )); then
     alert "OCR PDF: warning" "More than half the pages of $BASE came back empty ($vempty of $npages). The PDF was still saved."
   fi
@@ -1449,7 +1451,7 @@ for a in "$@"; do
   if [[ -d "$a" ]]; then
     for f in "${a:A}"/*(N.on); do
       if [[ "${f:l}" != *.pdf ]]; then ignored+=$f
-      elif [[ "${${f:t:r}:l}" == *_(lat|ita|fra|eng|spa|deu)(+(lat|ita|fra|eng|spa|deu))# ]]; then log "not an input (earlier output): ${f:t}"
+      elif [[ "${${f:t:r}:l}" == *_(lat|ita|fra|eng|spa|deu)(+(lat|ita|fra|eng|spa|deu))# || "${f:t:r}" == *" (original"*")" || "${f:t:r}" == *_ocr(-check|) ]]; then log "not an input (earlier output): ${f:t}"
       else files+=$f; fi
     done
   else
@@ -1534,6 +1536,28 @@ print(n(sys.argv[1]), n(sys.argv[2]))' "$in" "$outp" 2>>"$LOG")
   log "could not move original to Trash: $in"; return 1
 }
 
+# ---- put the OCR'd copy at the original path, same file name ----
+# Default: the original goes to the Trash, then the copy takes its name.
+# KEEP_ORIGINAL=1: the original is kept beside it as "name (original).pdf".
+# If the original cannot be moved, it stays and the copy is kept as name_ocr.pdf.
+replace_original() {   # replace_original input.pdf tempoutput.pdf
+  local in="$1" tmp="$2" keep
+  if [[ "${KEEP_ORIGINAL:-0}" == 1 ]]; then
+    keep="${in:r} (original).pdf"
+    [[ -e "$keep" ]] && keep="${in:r} (original $(date +%Y%m%d-%H%M%S)).pdf"
+    /bin/mv -n "$in" "$keep" && [[ ! -e "$in" ]] || { log "could not set original aside: $in"; keep=""; }
+    [[ -n "$keep" ]] && log "kept original (KEEP_ORIGINAL=1): ${keep:t}"
+  else
+    KEEP_ORIGINAL=0 trash_original "$in" "$tmp" || keep=""
+    [[ ! -e "$in" ]] && keep=trashed
+  fi
+  if [[ ! -e "$in" ]] && /bin/mv -n "$tmp" "$in"; then
+    log "replaced in place: $in"; return 0
+  fi
+  local alt="${in:r}_ocr.pdf"; /bin/mv -f "$tmp" "$alt"
+  log "original could not be moved; OCR'd copy saved as ${alt:t}"; return 1
+}
+
 human_size() {   # bytes -> "1.2 MB" / "340 KB"
   local b=$1
   if (( b >= 1048576 )); then printf '%.1f MB' $(( b / 1048576.0 ))
@@ -1555,11 +1579,12 @@ for f in $pdfs; do
   if (( rc )); then (( failures++ )); failed_names+=${f:t}
   elif [[ -n "$o" && "${rlines[2]:-}" == FLAGGED ]]; then
     (( nflag++ )); flagged_names+=${f:t}
-    log "NOT trashing ${f:t}: pages came out mostly black (check ${o:t})"
+    chk="${f:r}_ocr-check.pdf"; mv -f "$o" "$chk"
+    log "NOT replacing ${f:t}: pages came out mostly black (check ${chk:t})"
   elif [[ -n "$o" ]]; then
     (( ndone++ ))
     (( bytes_in += $(stat -f %z "$f"), bytes_out += $(stat -f %z "$o" 2>/dev/null || print 0) ))
-    trash_original "$f" "$o"
+    replace_original "$f" "$o"
   else (( nskip++ )); fi
 done
 (( ndone == 1 )) && summary="1 file complete" || summary="$ndone files complete"
@@ -1572,7 +1597,7 @@ summary+="."
 (( nskip )) && summary="${summary%.}; $nskip skipped."
 (( nflag )) && summary="${summary%.}; $nflag flagged (mostly black pages, original kept: ${(j:, :)flagged_names})."
 (( failures )) && summary="${summary%.}; $failures failed."
-title="OCR PDF"; (( BATCH )) && title="OCR PDF: batch finished"
+title="OCR PDF"; (( ${BATCH:-0} )) && title="OCR PDF: batch finished"
 log "SUMMARY: $summary"
 print -r -- "$summary"
 if (( nflag )); then alert "OCR PDF: check the output" "$summary See $LOG"

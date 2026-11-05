@@ -27,7 +27,7 @@ In Finder, right-click a scanned PDF, then Quick Actions, then OCR PDF. Choose t
 
 Batch: select several PDFs, or a folder, and run OCR PDF once. A folder means the PDFs directly inside it (not subfolders); other files and earlier outputs such as `name_lat.pdf` are ignored. You choose the languages once and, if any of the PDFs already have text, answer one Yes/No question for all of them. One summary at the end lists how many were done, skipped and failed.
 
-A file `letter.pdf` recognized as Latin and Italian becomes `letter_lat+ita.pdf` in the same folder.
+The OCR'd file keeps the original name and path (`letter.pdf` stays `letter.pdf`), so links from Zotero still work. The original goes to the Trash; with `KEEP_ORIGINAL=1` it is kept as `letter (original).pdf`.
 
 The Quick Action uses spectre mode (300 dpi black and white). From Terminal:
 
