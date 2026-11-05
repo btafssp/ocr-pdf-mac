@@ -1,6 +1,6 @@
 # ocr-pdf-mac
 
-Right-click OCR for scanned PDFs on a Mac. A Finder Quick Action named OCR PDF reads a scan with Kraken and writes a new PDF next to the original, with an invisible text layer you can search and copy. The original file is left alone.
+Right-click OCR for scanned PDFs on a Mac. A Finder Quick Action named OCR PDF reads a scan with Kraken and replaces it at the same path, with an invisible text layer you can search and copy. The original goes to the Trash (or is kept with `KEEP_ORIGINAL=1`).
 
 A PDF that already has real publisher text is skipped. An old invisible OCR layer is replaced.
 
@@ -23,13 +23,25 @@ The formula lives in the tap [btafssp/homebrew-tap](https://github.com/btafssp/h
 
 ## Use
 
-In Finder, right-click a scanned PDF, then Quick Actions, then OCR PDF. Choose the languages. They are used in the new file's name. The recognizer itself is multilingual.
+In Finder, right-click a scanned PDF, then Quick Actions, then OCR PDF. Choose the image mode (Auto is preselected; Return accepts it, or arrow to Spectre / Gray / Black & white / Dither), then the languages. Languages select OCR-cleanup dictionaries and the primary language for translation. The recognizer itself is multilingual.
 
 Batch: select several PDFs, or a folder, and run OCR PDF once. A folder means the PDFs directly inside it (not subfolders); other files and earlier outputs such as `name_lat.pdf` are ignored. You choose the languages once and, if any of the PDFs already have text, answer one Yes/No question for all of them. One summary at the end lists how many were done, skipped and failed.
 
 The OCR'd file keeps the original name and path (`letter.pdf` stays `letter.pdf`), so links from Zotero still work. The original goes to the Trash; with `KEEP_ORIGINAL=1` it is kept as `letter (original).pdf`.
 
-The Quick Action uses spectre mode (300 dpi black and white). From Terminal:
+### Image modes
+
+The Quick Action asks for a mode first; **Auto** is preselected, so Return accepts it.
+
+- **Auto** (`auto`): samples a few pages; picks Spectre when the ink is dark enough, Gray when the print is light or faint (and turns the black-border filter off for Gray).
+- **Spectre** (`spectre`): high-contrast 1-bit (Otsu + morphology), JBIG2-friendly. Best for dark, clean scans; can wash out light grey type.
+- **Gray** (`gray`): keeps greyscale JPEG pages. Gentler on light ink and show-through; larger files.
+- **Black & white** (`bw`): fixed-threshold 1-bit.
+- **Dither** (`dither`): Floyd–Steinberg 1-bit.
+
+Set `MODE=…` / `--mode=…` / `OCR_MODE=…` to skip the dialog. Details for each mode are below.
+
+From Terminal:
 
 ```sh
 ocr-pdf scan.pdf
@@ -38,11 +50,12 @@ MODE=graywhite ocr-pdf scan.pdf
 ocr-pdf --help
 ```
 
-`MODE` chooses the page image. The default is `bw`.
+`MODE` chooses the page image. The default is `auto`.
 
+- `auto` samples pages 2 / middle / near-end and picks `spectre` or `gray` from ink darkness (logged). When it chooses `gray`, black-border filtering is turned off.
 - `bw` is a black and white PNG. `BW_THRESHOLD` (default 165) is the cutoff.
 - `dither` is a Floyd-Steinberg black and white PNG.
-- `gray` is a greyscale JPEG. `JPEG_QUALITY` defaults to 32.
+- `gray` is a greyscale JPEG. Mild paper flatten (no autocontrast) so show-through does not read as highlight bars. `JPEG_QUALITY` defaults to 55.
 - `spectre` cleans and OCRs at the scan's native dpi, then saves smooth black and white at 300 dpi (`SMOOTH_BW_DPI`, default 300; 0 turns it off) with ink cut `SMOOTH_BW_CUT` (default 140; higher is bolder), then JBIG2.
 - `graywhite` is a greyscale JPEG with a white background and grey type, in the manner of a ScanTailor greyscale export. Ghostscript renders at `PROCESS_DPI` (default 300). Illumination is flattened on that same raster, with no blur. Kraken reads that plain grey, at `OCR_DPI` (default 300), so recognition is not done on the smaller export. The page is Lanczos-downsampled to `DPI` (default 260) only when the JPEG is saved. Word positions from the 300 dpi grey are scaled onto that JPEG, using each axis's real pixel ratio. `JPEG_QUALITY` defaults to 55 and `SHARPEN` defaults to 0, so a full letter stays near the size of the ScanTailor prototype. `SHARPEN=1` is a mild unsharp mask on the type only. `SHARPEN=2` is stronger. The light seal is not sharpened. Unpaper is not run, so the page is not recropped or shifted. Set `OCR_DPI` to use a different grey for Kraken.
 
@@ -55,6 +68,15 @@ The invisible text stays selectable and searchable, and it stays lined up with t
 Log: `~/Library/Logs/pdf_inbox_pipeline.log`
 
 Ghostscript renders each page, unpaper cleans it, and Kraken reads it. OCRmyPDF only compresses the result. It is not asked to recognize text.
+
+
+## Dictionary post-pass
+
+After Kraken, when the language picker includes **lat / eng / deu / spa / ita / fra**,
+`correct_alto.py` runs hunspell over the ALTO words (plus a small Latin OCR-confusion
+map). Dictionaries are in `share/ocr-pdf/dicts/`. Requires `brew install hunspell`.
+Set `POSTCORRECT=0` to skip. Kraken/CATMuS itself has no language lexicon — the picker
+does not switch the recognizer.
 
 ## Monthly update
 
@@ -105,3 +127,41 @@ To release a new version:
 3. Copy the formula to `btafssp/homebrew-tap` as `Formula/ocr-pdf.rb`.
 
 Keep `share/ocr-pdf/VERSION` and the version fallback in the scripts the same. Update the formula URL and sha256 when you tag the release.
+
+## English translation and abstract (0.2.15)
+
+For jobs whose primary picker language is `lat` / `ita` / `fra` / `spa` / `deu`,
+ocr-pdf writes `Name.en.txt` beside the PDF. Picker selections are normalized in
+Latin / Italian / French / English / Spanish / German order; the first selected
+language in that order is primary. English-primary jobs are not translated.
+Set `TRANSLATE=0` to skip translation.
+
+- **Latin:** on-device Apple `/usr/bin/fm respond --model system` (never PCC),
+  with `--guardrails permissive-content-transformations --no-stream`. A working
+  fm command with its license accepted is required; Opus-MT and the translation
+  venv are no longer needed for Latin. Mixed Italian passages are included.
+- **Italian / French / Spanish / German:** existing offline Argos packages and
+  venv under `~/Library/Application Support/ocr-pdf/translate/`, through
+  `share/ocr-pdf/translate_txt.py`.
+
+After a successful English sidecar, fm writes `Name.abstract.txt` in the same
+folder, using only the English text. Set `ABSTRACT=0` to skip. Long documents
+are split into bounded chunks, summarized in parallel, and hierarchically merged
+rather than sent in one oversized request. Latin translations are also chunked
+and assembled in source order, without summarizing the translation.
+
+`FM_JOBS` defaults to all CPU cores (limited by available chunks),
+`FM_CHUNK_CHARS` to 2400 input characters, and `FM_TIMEOUT` to 600 seconds per
+request. Context-limit failures retry smaller chunks. fm stages have a 24-hour
+outer limit; modern-language translation keeps its 30-minute limit. The real bash
+worker `fm_worker.sh` is launched by the stdlib helper `fm_text.py`, not exported
+zsh functions.
+
+Missing fm skips Latin translation and abstracts with a log entry; modern-language
+translation can still run. Any sidecar failure leaves the PDF and prior successful
+sidecars intact. Generated translations and abstracts still need scholarly review:
+OCR errors and model mistakes can remain. `share/ocr-pdf/abstract_txt.py` remains
+available as a manual extractive fallback, but is not the default pipeline path.
+
+This is a source / local-install update. The Homebrew formula version and tap are
+not advanced by this change; a tagged Homebrew release is a separate step.

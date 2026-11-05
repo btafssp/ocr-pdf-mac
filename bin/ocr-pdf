@@ -16,7 +16,9 @@
 #      whether to OCR it anyway, and Yes runs the full pipeline as FORCE=1).
 #      An old invisible OCR layer (ScanSnap,
 #      Tesseract, ...) is fine: it is replaced.
-#   1. language picker (one dialog; OCR_LANGS=lat+ita skips it)
+#   1. image-mode picker (Auto / Spectre / Gray / BW / Dither; MODE=spectre
+#      or OCR_MODE=… skips it; Auto is the default and stays highlighted)
+#   1b. language picker (one dialog; OCR_LANGS=lat+ita skips it)
 #   2. per sheet, in parallel (all cores):
 #        Ghostscript rasterize grayscale (graywhite: PROCESS_DPI, else DPI)
 #        -> unpaper (split 2-up spreads, deskew, despeckle, black filter)
@@ -32,6 +34,8 @@
 #   6. sanity check (page count, at least 50 characters per page), then move
 #      into place. Fewer characters than that is treated as no text and not
 #      saved. More than half the pages empty is a warning; the PDF is kept.
+#   7. English sidecar: Latin via on-device fm, modern languages via Argos;
+#      scholarly abstract via fm from the successful English sidecar.
 #
 # Every stage has a timeout / stall watchdog: if something stops making
 # progress you get an alert saying which stage, instead of a spinning gear.
@@ -40,15 +44,18 @@
 #
 # Usage:
 #   ocr-pdf [--version] [--no-blackfilter] [--keep-alto] [--force] file.pdf|folder ...
-#   Automator:  MODE=spectre "/opt/homebrew/bin/ocr-pdf" "$@"
+#   Automator:  MODE=auto "/opt/homebrew/bin/ocr-pdf" "$@"   # Auto preselected in mode dialog
 #
 # Environment:
-#   MODE=bw|dither|gray|spectre|graywhite|stgray
+#   MODE=auto|bw|dither|gray|spectre|graywhite|stgray
+#                                auto (default) samples a few pages and picks
+#                                spectre (dark, high-contrast ink → 1-bit) or
+#                                gray (light / washed / show-through → JPEG).
+#                                Explicit MODE=… still overrides.
 #                                stgray = ScanTailor-like grey JPEG (q85):
 #                                split, borders cleared, even lighting.
 #   FINAL_DPI=300                opt-in: enlarge the saved image only, after
 #                                OCR at native dpi (default off)
-#                                default bw
 #                                spectre = 300 dpi Otsu B&W, TIFF, then JBIG2
 #                                graywhite = white paper, grey type, greyscale
 #                                JPEG. Unpaper is skipped. Ghostscript renders
@@ -63,8 +70,21 @@
 #                                is not the OCR grid.
 #   SPLIT=auto|always|never      auto: page wider than 1.25:1 = 2-up spread
 #   BLACKFILTER=on|off           unpaper black-border filter (off for faint print)
-#   OCR_LANGS=lat+ita            skip the picker (languages for the recognizer;
-#                                CATMuS-Print is multilingual)
+#   OCR_LANGS=lat+ita            skip the picker; also selects hunspell
+#                                dictionaries for the ALTO post-pass
+#                                (lat/eng/deu/spa/ita/fra). Kraken itself
+#                                always uses CATMuS-Print (no lang switch).
+#   POSTCORRECT=1                run hunspell ALTO post-pass (default 1 when
+#                                langs include a supported code; 0 to skip)
+#   OCR_PDF_DICTS=/path/dicts    override dictionary root (default: share/ocr-pdf/dicts)
+#   TRANSLATE=1                  write <output>.en.txt (offline English) when the
+#                                primary lang lat uses on-device Apple fm;
+#                                ita|fra|spa|deu use Argos. 0 = off
+#   ABSTRACT=1                   after a successful .en.txt, write
+#                                <output>.abstract.txt via on-device fm. 0 = off
+#   FM_JOBS=N                    concurrent fm workers (default: all CPU cores)
+#   FM_CHUNK_CHARS=2400          maximum input characters per fm chunk
+#   FM_TIMEOUT=600               timeout in seconds per fm request
 #   KEEP_ALTO=1                  keep ALTO XML in <output>_alto/
 #   OUTPUT_TYPE=pdf|pdfa         default pdf
 #   FORCE=1                      OCR even a PDF that already has real text
@@ -78,7 +98,8 @@
 #   KEEP_ORIGINAL=1              keep the original beside it as "name (original).pdf"
 #   OCR_PDF_TRASH_CMD="cmd"      command used instead of /usr/bin/trash (testing)
 #   (several files / a folder = one batch: one language and one Yes/No question)
-#   JPEG_QUALITY=32              gray JPEG and ocrmypdf (graywhite default: 55)
+#   JPEG_QUALITY=55              gray / graywhite JPEG and ocrmypdf (stgray: 85;
+#                                bw/dither/spectre fallback still 32)
 #   SHARPEN=0                    graywhite type-edge sharpen. 1 is a mild
 #                                unsharp on the type, 2 is stronger.
 #                                The 0.6 px blur is not used.
@@ -106,7 +127,7 @@ SELF="${0:A}"
 LOG="$HOME/Library/Logs/pdf_inbox_pipeline.log"
 STATE_DIR="$HOME/Library/Application Support/pdf_inbox_pipeline"
 # Keep this fallback in step with share/ocr-pdf/VERSION.
-VERSION=0.2.8
+VERSION=0.2.15
 _verfile="${SELF:h:h}/share/ocr-pdf/VERSION"
 if [[ -r $_verfile ]]; then
   VERSION=$(<"$_verfile")
@@ -152,8 +173,12 @@ if [[ -z $GLYPHLESS_FONT ]]; then
 fi
 
 # ---- settings ---------------------------------------------------------------
-MODE="${MODE:-bw}"
+MODE="${MODE:-auto}"
+# Remember whether the caller fixed MODE (Quick Action, env). auto is resolved
+# per file after a quick page sample.
+MODE_REQUESTED="$MODE"
 # graywhite output is 260 dpi. The render is finer; see PROCESS_DPI.
+# auto keeps the generic 250 dpi default until pick_image_mode chooses.
 if [[ "$MODE" == spectre || "$MODE" == stgray ]]; then
   DPI="${SPECTRE_DPI:-300}"
 elif [[ "$MODE" == graywhite ]]; then
@@ -168,13 +193,17 @@ OCR_DPI="${OCR_DPI:-300}"
 SPLIT="${SPLIT:-auto}"
 BLACKFILTER="${BLACKFILTER:-on}"
 KEEP_ALTO="${KEEP_ALTO:-0}"
+POSTCORRECT="${POSTCORRECT:-1}"
+TRANSLATE="${TRANSLATE:-1}"
+TRANSLATE_DIR="${TRANSLATE_DIR:-$HOME/Library/Application Support/ocr-pdf/translate}"
+ABSTRACT="${ABSTRACT:-1}"
 OUTPUT_TYPE="${OUTPUT_TYPE:-pdf}"
 FORCE="${FORCE:-0}"
 NO_UI="${NO_UI:-0}"
 # graywhite default is quality 55 with sharpening off. On a full letter that
 # stays under about 364 KB. Quality 65 with sharpen 1 was the 412 KB file.
 # An explicit JPEG_QUALITY or SHARPEN still wins.
-if [[ "$MODE" == graywhite ]]; then
+if [[ "$MODE" == graywhite || "$MODE" == gray ]]; then
   JPEG_QUALITY="${JPEG_QUALITY:-55}"
 elif [[ "$MODE" == stgray ]]; then
   JPEG_QUALITY="${JPEG_QUALITY:-85}"
@@ -447,7 +476,23 @@ def to_output(image, src_dpi, out_dpi):
 if mode not in ("graywhite", "stgray") and not (mode == "spectre" and smooth_dpi > 0):
     im = to_output(im, process_dpi, dpi)
 if mode == "gray":
-    ImageOps.autocontrast(im, cutoff=1).save(dst + ".jpg", "JPEG", quality=q, optimize=True, dpi=res)
+    # Soft greyscale JPEG. Autocontrast made pale boxes around type and
+    # crushed light ink; plain JPEG left show-through as gray "highlight"
+    # bars on whitened paper. Mild illumination flatten (gentler than
+    # graywhite) lifts paper toward white and keeps grey type. q=55.
+    import numpy as np
+    a = np.asarray(im, np.float32)
+    f = max(1, process_dpi // 40)
+    sw, sh = max(1, im.width // f), max(1, im.height // f)
+    bg_im = im.resize((sw, sh), Image.BILINEAR)
+    if sw >= 7 and sh >= 7:
+        bg_im = bg_im.filter(ImageFilter.MaxFilter(7))
+    bg_im = bg_im.filter(ImageFilter.GaussianBlur(8))
+    bg = np.asarray(bg_im.resize(im.size, Image.BILINEAR), np.float32)
+    r = np.clip(a / np.maximum(bg, 1), 0, 1.5)
+    t = np.clip((r - 0.18) / (0.90 - 0.18), 0, 1)
+    out = Image.fromarray((t * 255 + 0.5).astype(np.uint8))
+    out.save(dst + ".jpg", "JPEG", quality=q, optimize=True, dpi=res)
 elif mode == "dither":
     ImageOps.autocontrast(im, cutoff=1).convert("1", dither=Image.Dither.FLOYDSTEINBERG).save(
         dst + ".png", "PNG", optimize=True, dpi=res)
@@ -964,7 +1009,14 @@ for img in imgs:
         # one horizontal scale per line, so the line extracts as one line
         natural = font.text_length(" ".join(texts), fontsize=size) or 1.0
         x0 = box[0][0]; x1 = max(bx + bw for bx, _, bw, _ in box)
-        sx = max((x1 - x0) / natural, 0.05)
+        sx = (x1 - x0) / natural
+        # each word + its space must end before the next word's box starts,
+        # or poppler/Preview see no gap and glue the words (0.2.13)
+        for i in range(len(texts) - 1):
+            adv = font.text_length(texts[i] + " ", fontsize=size)
+            if adv > 0:
+                sx = min(sx, (box[i + 1][0] - box[i][0]) * 0.98 / adv)
+        sx = max(sx, 0.05)
         base = pymupdf.Point(x0, ly + lh * 0.8)
         tw = pymupdf.TextWriter(page.rect)
         for i, (t, (bx, _, _, _)) in enumerate(zip(texts, box)):
@@ -1184,6 +1236,186 @@ AS
   print -r -- "$chosen"
 }
 
+pick_mode() {   # pick_mode "file name"  -> prints auto|spectre|gray|bw|dither|CANCEL
+  # Concrete MODE already set (Quick Action MODE=spectre, CLI --mode=…): keep it.
+  if [[ -n "${MODE_REQUESTED:-}" && "$MODE_REQUESTED" != auto ]]; then
+    print -r -- "$MODE_REQUESTED"; return
+  fi
+  # OCR_MODE=auto|spectre|… skips the dialog (batch sets this after one ask).
+  if [[ -n "${OCR_MODE:-}" ]]; then
+    case "${OCR_MODE:l}" in
+      auto|spectre|gray|bw|dither|graywhite|stgray) print -r -- "${OCR_MODE:l}"; return ;;
+      *) log "WARNING: ignoring unknown OCR_MODE=$OCR_MODE"; ;;
+    esac
+  fi
+  [[ "$NO_UI" == 1 ]] && { print auto; return; }
+  local last="auto" chosen
+  [[ -r "$STATE_DIR/last_mode" ]] && last=$(<"$STATE_DIR/last_mode")
+  case "$last" in auto|spectre|gray|bw|dither) ;; *) last=auto ;; esac
+  chosen=$(with_timeout 600 $OSASCRIPT - "$1" "$last" 2>>"$LOG" <<'AS'
+use AppleScript version "2.4"
+use framework "AppKit"
+use scripting additions
+on run argv
+  set fname to item 1 of argv
+  set lastMode to item 2 of argv
+  set modeList to {"Auto (pick from the scan)", "Spectre (1-bit / JBIG2)", "Gray (greyscale JPEG)", "Black & white", "Dither"}
+  set defaultItem to "Auto (pick from the scan)"
+  if lastMode is "spectre" then set defaultItem to "Spectre (1-bit / JBIG2)"
+  if lastMode is "gray" then set defaultItem to "Gray (greyscale JPEG)"
+  if lastMode is "bw" then set defaultItem to "Black & white"
+  if lastMode is "dither" then set defaultItem to "Dither"
+  bringFront()
+  set chosen to choose from list modeList with title "OCR image mode" with prompt ("Image mode for:" & return & fname & return & return & "Auto is usually right. Arrow keys change the choice; Return accepts.") default items {defaultItem} OK button name "Continue"
+  if chosen is false then return "CANCEL"
+  return item 1 of chosen
+end run
+on bringFront()
+  try
+    (current application's NSApplication's sharedApplication())'s setActivationPolicy:0
+    (current application's NSRunningApplication's currentApplication())'s activateWithOptions:3
+  end try
+  activate
+  delay 0.15
+  activate
+end bringFront
+AS
+  ) || { print CANCEL; return; }
+  [[ "$chosen" == CANCEL || -z "$chosen" ]] && { print CANCEL; return; }
+  case "$chosen" in
+    Auto*) code=auto ;;
+    Spectre*) code=spectre ;;
+    Gray*) code=gray ;;
+    Black*) code=bw ;;
+    Dither*) code=dither ;;
+    *) code=auto ;;
+  esac
+  mkdir -p "$STATE_DIR" && print -r -- "$code" >"$STATE_DIR/last_mode"
+  print -r -- "$code"
+}
+
+
+# =============================================================================
+# ALTO post-correct: hunspell + OCR confusion rules (langs from the picker)
+# =============================================================================
+find_share_ocr_pdf() {
+  local c
+  for c in \
+    "${SELF:h:h}/share/ocr-pdf" \
+    "$HOME/Developer/ocr-pdf-mac/share/ocr-pdf" \
+    "$BREW_PREFIX/share/ocr-pdf" \
+    "/opt/homebrew/share/ocr-pdf" \
+    "$STATE_DIR"
+  do
+    [[ -d $c ]] && { print -r -- "$c"; return 0; }
+  done
+  return 1
+}
+
+find_dicts_root() {
+  [[ -n "${OCR_PDF_DICTS:-}" && -d ${OCR_PDF_DICTS} ]] && { print -r -- "$OCR_PDF_DICTS"; return 0; }
+  local share d
+  share=$(find_share_ocr_pdf) || true
+  [[ -n $share && -d $share/dicts ]] && { print -r -- "$share/dicts"; return 0; }
+  for d in \
+    "$HOME/Developer/ocr-pdf-mac/share/ocr-pdf/dicts" \
+    "$STATE_DIR/dicts" \
+    "$HOME/Library/Spelling"
+  do
+    [[ -d $d ]] && { print -r -- "$d"; return 0; }
+  done
+  return 1
+}
+
+# run_translate OUT.pdf LANGS [DEST.en.txt] — English sidecar beside the PDF.
+# Latin needs only fm + the Kraken Python; modern languages keep their Argos venv.
+# Sidecar failures never fail OCR or replace a previous successful sidecar.
+run_translate() {
+  local pdf=$1 lang=${2%%+*} script share tpy txt dst timeout
+  local -a args
+  [[ "$TRANSLATE" == 1 ]] || { log "translate: skipped (TRANSLATE=$TRANSLATE)"; return 0; }
+  [[ "$lang" == (lat|ita|fra|spa|deu) ]] || { log "translate: skipped (primary lang $lang)"; return 0; }
+  share=$(find_share_ocr_pdf) || true
+  if [[ "$lang" == lat ]]; then
+    [[ -x /usr/bin/fm ]] || { log "translate: /usr/bin/fm unavailable; skipping Latin (PDF kept)"; return 0; }
+    script="$share/fm_text.py"
+    [[ -f $script ]] || script="$HOME/Developer/ocr-pdf-mac/share/ocr-pdf/fm_text.py"
+    [[ -f $script && -f ${script:h}/fm_worker.sh ]] || { log "translate: fm helpers missing; skip"; return 0; }
+    tpy="$PY"; timeout=86400
+    args=(translate --jobs "${FM_JOBS:-$NCPU}" --chunk-chars "${FM_CHUNK_CHARS:-2400}" --timeout "${FM_TIMEOUT:-600}")
+    log "translate: Latin via on-device fm (up to ${FM_JOBS:-$NCPU} workers)"
+  else
+    tpy="$TRANSLATE_DIR/venv/bin/python"
+    [[ -x "$tpy" ]] || { log "translate: no Argos venv at $TRANSLATE_DIR; skip"; return 0; }
+    script="$share/translate_txt.py"
+    [[ -f $script ]] || script="$HOME/Developer/ocr-pdf-mac/share/ocr-pdf/translate_txt.py"
+    [[ -f $script ]] || { log "translate: translate_txt.py not found; skip"; return 0; }
+    timeout=1800; args=("$lang")
+    log "translate: $lang via Argos"
+  fi
+  txt="$WORK/ocr.txt"; dst=${3:-${pdf:r}.en.txt}
+  "$PY" -c 'import sys,fitz; d=fitz.open(sys.argv[1]); open(sys.argv[2],"w",encoding="utf-8").write("\n\n".join(p.get_text() for p in d))' "$pdf" "$txt" 2>>"$LOG" \
+    || { log "translate: text extraction failed"; notify "Translation failed (PDF is fine)" "$BASE"; return 0; }
+  notify "Translating ($lang→en)…" "$BASE"
+  if with_timeout "$timeout" "$tpy" "$script" "${args[@]}" "$txt" "$dst" 2>>"$LOG"; then
+    log "translate: wrote $dst"
+    run_abstract "$dst"
+  else
+    rm -f "$dst.part"; log "translate: failed for $lang (PDF / previous sidecar kept)"
+    notify "Translation failed (PDF is fine)" "$BASE"
+  fi
+  return 0
+}
+
+# run_abstract IN.en.txt — fm scholarly abstract using only the English input.
+# Long documents are summarized in parallel parts, then hierarchically merged.
+run_abstract() {
+  local en=$1 dst script share
+  [[ "$ABSTRACT" == 1 ]] || { log "abstract: skipped (ABSTRACT=$ABSTRACT)"; return 0; }
+  [[ -n $en && -s $en ]] || { log "abstract: no .en.txt; skip"; return 0; }
+  [[ -x /usr/bin/fm ]] || { log "abstract: /usr/bin/fm unavailable; skip (PDF / .en.txt kept)"; return 0; }
+  share=$(find_share_ocr_pdf) || true
+  script="$share/fm_text.py"
+  [[ -f $script ]] || script="$HOME/Developer/ocr-pdf-mac/share/ocr-pdf/fm_text.py"
+  [[ -f $script && -f ${script:h}/fm_worker.sh ]] || { log "abstract: fm helpers missing; skip"; return 0; }
+  dst="${en%.en.txt}.abstract.txt"
+  [[ "$en" == *.en.txt ]] || dst="${en:r}.abstract.txt"
+  notify "Abstracting (fm)…" "${BASE:-${en:t}}"
+  if with_timeout 86400 "$PY" "$script" abstract \
+      --jobs "${FM_JOBS:-$NCPU}" --chunk-chars "${FM_CHUNK_CHARS:-2400}" \
+      --timeout "${FM_TIMEOUT:-600}" "$en" "$dst" 2>>"$LOG"; then
+    log "abstract: wrote $dst"
+  else
+    log "abstract: failed (PDF / .en.txt / previous abstract kept)"
+    notify "Abstract failed (PDF is fine)" "${BASE:-${en:t}}"
+  fi
+  return 0
+}
+
+# run_postcorrect ALTO_DIR LANGS  — edits ALTO in place when langs need a dict
+run_postcorrect() {
+  local alto=$1 langs=$2
+  [[ "$POSTCORRECT" == 1 ]] || { log "postcorrect: skipped (POSTCORRECT=$POSTCORRECT)"; return 0; }
+  # Trigger when any supported picker code is present.
+  [[ "$langs" == *(lat|eng|deu|spa|ita|fra)* ]] || {
+    log "postcorrect: skipped (no dict-backed lang in $langs)"; return 0
+  }
+  local share script dicts hunspell
+  share=$(find_share_ocr_pdf) || true
+  script=""
+  [[ -n $share && -f $share/correct_alto.py ]] && script="$share/correct_alto.py"
+  [[ -z $script && -f $HOME/Developer/ocr-pdf-mac/share/ocr-pdf/correct_alto.py ]] \
+    && script="$HOME/Developer/ocr-pdf-mac/share/ocr-pdf/correct_alto.py"
+  [[ -n $script ]] || { log "postcorrect: correct_alto.py not found; skip"; return 0; }
+  dicts=$(find_dicts_root) || { log "postcorrect: no dicts root; skip"; return 0; }
+  hunspell=$(resolve_tool hunspell || true)
+  [[ -n $hunspell ]] || { log "postcorrect: hunspell not installed; skip"; return 0; }
+  log "postcorrect: langs=$langs dicts=$dicts"
+  with_timeout 600 \
+    "$PY" "$script" "$alto" "$langs" --dicts-root "$dicts" --hunspell "$hunspell" 2>>"$LOG" \
+    || log "postcorrect: non-zero exit (continuing with uncorrected ALTO)"
+}
+
 # =============================================================================
 # Kraken stage: parallel workers + stall watchdog
 # =============================================================================
@@ -1245,6 +1477,138 @@ watch_progress() {
 }
 
 # =============================================================================
+# Auto MODE: sample a few pages, pick spectre (1-bit) or gray (JPEG)
+# =============================================================================
+# Thresholds (calibrated on faint Leo XIII vs darker / already-B&W Periodica):
+#   ink8   = mean of the darkest 8% of pixels (inner crop). True black ≈ 0–40;
+#            light-grey type on Leo ≈ 120–170.
+#   vdark  = % of pixels with luminance < 64. Dark ink / B&W ≈ 8–15%; Leo ≈ 0.
+# Prefer gray when ink is washed (ink8 >= 85) or almost no true black
+# (vdark < 1.5). Otherwise spectre.
+apply_mode_defaults() {
+  # Re-apply DPI / JPEG defaults for a MODE chosen after startup (auto).
+  case "$MODE" in
+    spectre|stgray)
+      DPI="${SPECTRE_DPI:-300}"
+      ;;
+    graywhite)
+      DPI="${DPI:-260}"
+      JPEG_QUALITY="${JPEG_QUALITY:-55}"
+      ;;
+    gray)
+      DPI="${DPI:-250}"
+      JPEG_QUALITY="${JPEG_QUALITY:-55}"
+      ;;
+    *)
+      DPI="${DPI:-250}"
+      ;;
+  esac
+  if [[ "$MODE" == stgray ]]; then
+    JPEG_QUALITY="${JPEG_QUALITY:-85}"
+  fi
+}
+
+pick_image_mode() {   # pick_image_mode /path/file.pdf page_count  -> prints spectre|gray
+  local pdf="$1" sheets="$2"
+  local sample_dpi=120
+  local -a pages=()
+  local p tmp metrics choice
+  if (( sheets <= 0 )); then
+    print spectre; return
+  elif (( sheets == 1 )); then
+    pages=(1)
+  elif (( sheets == 2 )); then
+    pages=(1 2)
+  else
+    # Prefer a content page over a cover, the middle, and near the end.
+    pages=(2 $(( (sheets + 1) / 2 )) $(( sheets > 3 ? sheets - 1 : sheets )))
+  fi
+  # Unique, in range.
+  local -a uniq=()
+  for p in $pages; do
+    (( p < 1 )) && p=1
+    (( p > sheets )) && p=$sheets
+    (( ${uniq[(Ie)$p]} )) || uniq+=$p
+  done
+  pages=($uniq)
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/ocr_mode.XXXXXX") || { print spectre; return; }
+  for p in $pages; do
+    with_timeout 60 $GS -dSAFER -dBATCH -dNOPAUSE -dQUIET -sDEVICE=pnggray \
+      -r$sample_dpi -dFirstPage=$p -dLastPage=$p \
+      -o "$tmp/p-$p.png" "$pdf" </dev/null 2>>"$LOG" \
+      || { log "auto mode: Ghostscript failed sampling page $p; defaulting to spectre"; rm -rf "$tmp"; print spectre; return; }
+  done
+  metrics=$("$PY" - "$tmp" <<'PY' 2>>"$LOG"
+import os, sys, glob, statistics as st
+from PIL import Image, ImageStat
+tmpdir = sys.argv[1]
+rows = []
+for path in sorted(glob.glob(os.path.join(tmpdir, "p-*.png"))):
+    im = Image.open(path).convert("L")
+    w, h = im.size
+    imc = im.crop((int(w * 0.10), int(h * 0.10), int(w * 0.90), int(h * 0.90)))
+    hist = imc.histogram()
+    total = sum(hist) or 1
+    mean = ImageStat.Stat(imc).mean[0]
+    dark = sum(hist[:128]) / total * 100.0
+    vdark = sum(hist[:64]) / total * 100.0
+    mid = sum(hist[128:200]) / total * 100.0
+    need = max(1, int(total * 0.08))
+    ink_n = ink_sum = 0
+    for i, c in enumerate(hist):
+        take = min(c, need - ink_n)
+        if take:
+            ink_sum += i * take
+            ink_n += take
+        if ink_n >= need:
+            break
+    ink8 = ink_sum / ink_n if ink_n else 255.0
+    cum = 0
+    p5 = p95 = 0
+    for i, c in enumerate(hist):
+        cum += c
+        if cum >= total * 0.05 and not p5:
+            p5 = i
+        if cum >= total * 0.95 and not p95:
+            p95 = i
+            break
+    contrast = p95 - p5
+    page = os.path.splitext(os.path.basename(path))[0]
+    rows.append((page, mean, dark, vdark, mid, ink8, contrast))
+    print(f"  sample {page}: mean={mean:.1f} dark%={dark:.1f} vdark%={vdark:.1f} mid%={mid:.1f} ink8={ink8:.1f} contrast={contrast}")
+if not rows:
+    print("DECISION spectre reason=no-samples")
+    sys.exit(0)
+ink8s = [r[5] for r in rows]
+vdarks = [r[3] for r in rows]
+ink8_med = st.median(ink8s)
+vdark_mean = sum(vdarks) / len(vdarks)
+# Light / washed / show-through → keep greyscale JPEG. Dark ink → 1-bit spectre.
+if ink8_med >= 85.0 or vdark_mean < 1.5:
+    reason = f"ink8_med={ink8_med:.1f} vdark_mean={vdark_mean:.1f} (>=85 ink or <1.5% true-black -> gray)"
+    print(f"DECISION gray reason={reason}")
+else:
+    reason = f"ink8_med={ink8_med:.1f} vdark_mean={vdark_mean:.1f} (dark enough -> spectre)"
+    print(f"DECISION spectre reason={reason}")
+PY
+  ) || { log "auto mode: metric script failed; defaulting to spectre"; rm -rf "$tmp"; print spectre; return; }
+  rm -rf "$tmp"
+  # Log every sample line; parse the DECISION.
+  local line
+  choice=spectre
+  while IFS= read -r line; do
+    log "auto mode:$line"
+    if [[ "$line" == DECISION\ * ]]; then
+      choice=${${line#DECISION }%% *}
+    fi
+  done <<<"$metrics"
+  case "$choice" in
+    gray|spectre) print -r -- "$choice" ;;
+    *) print spectre ;;
+  esac
+}
+
+# =============================================================================
 # One PDF
 # =============================================================================
 process_one() {
@@ -1289,6 +1653,37 @@ process_one() {
   fi
   (( sheets > 0 )) || { alert "OCR PDF" "$BASE has no pages."; return 1; }
 
+  # --- 0a. image mode (dialog when MODE is auto / unset) ---
+  local mode_choice
+  mode_choice=$(pick_mode "$BASE")
+  [[ "$mode_choice" == CANCEL ]] && { log "cancelled at mode picker"; return 0; }
+  MODE_REQUESTED="$mode_choice"
+  MODE="$mode_choice"
+  apply_mode_defaults
+
+  # --- 0b. auto MODE (per file): sample pages when Auto was chosen ---
+  local auto_chose=""   # capitalised label when Auto picked spectre/gray/…
+  if [[ "$MODE_REQUESTED" == (auto|"") ]]; then
+    local picked
+    picked=$(pick_image_mode "$pdf" "$sheets")
+    MODE="$picked"
+    apply_mode_defaults
+    log "auto mode: chose MODE=$MODE DPI=$DPI JPEG_QUALITY=$JPEG_QUALITY BLACKFILTER=$BLACKFILTER"
+    case "$MODE" in
+      spectre) auto_chose=Spectre ;;
+      gray)    auto_chose=Gray ;;
+      bw)      auto_chose="Black & white" ;;
+      dither)  auto_chose=Dither ;;
+      *)       auto_chose="${(C)MODE}" ;;
+    esac
+    notify "Auto chose $auto_chose" "$BASE"
+  fi
+  # Faint / washed greyscale: unpaper's black-border filter eats light ink.
+  if [[ "$MODE" == gray && "$BLACKFILTER" == on ]]; then
+    BLACKFILTER=off
+    log "MODE=gray: BLACKFILTER=off (faint-print safeguard)"
+  fi
+
   # --- 1. languages ---
   local langs; langs=$(pick_langs "$BASE")
   [[ "$langs" == CANCEL ]] && { log "cancelled at language picker"; return 0; }
@@ -1297,7 +1692,11 @@ process_one() {
   # it at the original path, so the file name never changes (Zotero links).
   local out="${pdf:h}/.${pdf:t:r}.ocr-tmp.pdf"
   log "languages: $langs"
-  notify "Starting: $sheets page(s), languages $langs" "$BASE"
+  if [[ -n "$auto_chose" ]]; then
+    notify "Starting: $sheets page(s), Auto→$auto_chose, languages $langs" "$BASE"
+  else
+    notify "Starting: $sheets page(s), languages $langs" "$BASE"
+  fi
 
   # --- 2. rasterize + clean, all sheets in parallel ---
   # spectre defaults: smooth B&W saved at 300 dpi, cut 140 (cleaning + OCR stay at native dpi)
@@ -1349,6 +1748,9 @@ process_one() {
   log "Kraken done ($(elapsed $((EPOCHSECONDS - t0))))"
 
   # --- 4. text layer PDF ---
+  # --- 3b. dictionary post-pass on ALTO (langs from picker) ---
+  run_postcorrect "$WORK/alto" "$langs"
+
   notify "Building PDF…" "$BASE"
   local npages=${#grays}
   with_timeout $(( 120 + 10 * npages )) "$PY" "$WORK/altolayer.py" "$WORK/pages" "$WORK/alto" \
@@ -1388,6 +1790,7 @@ process_one() {
   fi
   mv -f "$final" "$out" || { alert "OCR PDF: failed" "Could not write $out"; return 1; }
   if [[ "$KEEP_ALTO" == 1 ]]; then rm -rf "${pdf:r}_alto"; cp -R "$WORK/alto" "${pdf:r}_alto"; fi
+  run_translate "$out" "$langs" "${pdf:r}.en.txt"   # $out replaces $pdf in place
 
   local took=$(elapsed $((EPOCHSECONDS - t0))) size=$(du -h "$out" | cut -f1)
   local note=""; (( ${#missing} )) && note=" — ${#missing} page(s) without text"
@@ -1415,12 +1818,13 @@ process_one() {
 # main
 # =============================================================================
 usage() {
-  print -u2 -- "Usage: ${SELF:t} [--version] [--no-blackfilter] [--keep-alto] [--force] file.pdf|folder ...
+  print -u2 -- "Usage: ${SELF:t} [--version] [--mode=auto|spectre|gray|bw|dither|…] [--no-blackfilter] [--keep-alto] [--force] file.pdf|folder ...
 
-MODE=bw|dither|gray|spectre|graywhite|stgray   (default bw)
+MODE / --mode / OCR_MODE (default auto; Quick Action shows a picker with Auto selected)
+  auto       sample a few pages and pick spectre or gray (dialog default)
   bw         black and white PNG. BW_THRESHOLD is the cutoff (default 165).
   dither     Floyd-Steinberg black and white PNG.
-  gray       greyscale JPEG. JPEG_QUALITY (default 32).
+  gray       greyscale JPEG. JPEG_QUALITY (default 55). No autocontrast.
   spectre    300 dpi Otsu black and white TIFF, then JBIG2. DPI comes from
              SPECTRE_DPI (default 300), not from DPI.
   graywhite  greyscale JPEG, white paper and grey type. Ghostscript renders
@@ -1430,14 +1834,17 @@ MODE=bw|dither|gray|spectre|graywhite|stgray   (default bw)
              OCR_DPI (default 300), the same grid as cleaning. Downsampling
              to DPI is the saved JPEG only. SHARPEN (default 0) leaves the
              type as downsampled. 1 sharpens the type only.
+  stgray     ScanTailor-like grey JPEG (JPEG_QUALITY default 85).
 
 DPI is the output resolution (graywhite default 260; spectre uses SPECTRE_DPI).
 PROCESS_DPI is the graywhite render and cleaning resolution (default 300).
 OCR_DPI is the graywhite grey Kraken reads (default 300).
 Several PDFs or a folder (its PDFs at the top level, not subfolders) run as
-one batch: languages and "OCR anyway?" are asked once, one summary at the end.
-OCR_LANGS=lat+ita skips the language dialog. FORCE=1 OCRs a PDF that already
-has real text (OCR_PDF_ANSWER=yes|no answers the question for tests).
+one batch: image mode, languages and \"OCR anyway?\" are asked once, one
+summary at the end.
+OCR_LANGS=lat+ita skips the language dialog. OCR_MODE=spectre skips the mode
+dialog. FORCE=1 OCRs a PDF that already has real text (OCR_PDF_ANSWER=yes|no
+answers the question for tests).
 NO_UI=1 turns alerts off."
 }
 
@@ -1445,6 +1852,12 @@ while [[ $# -gt 0 && "$1" == --* ]]; do
   case "$1" in
     --version)        print -r -- "ocr-pdf $VERSION"; exit 0 ;;
     --help)           usage; exit 0 ;;
+    --mode=*)         MODE="${1#--mode=}"; MODE_REQUESTED="$MODE" ;;
+    --mode)
+      shift
+      [[ $# -gt 0 ]] || { print -u2 "ocr-pdf: --mode needs a value"; exit 2; }
+      MODE="$1"; MODE_REQUESTED="$MODE"
+      ;;
     --no-blackfilter) BLACKFILTER=off ;;
     --blackfilter)    BLACKFILTER=on ;;
     --keep-alto)      KEEP_ALTO=1 ;;
@@ -1455,6 +1868,8 @@ while [[ $# -gt 0 && "$1" == --* ]]; do
   esac
   shift
 done
+# Re-apply DPI / JPEG defaults if --mode changed MODE after the startup block.
+apply_mode_defaults
 if (( $# == 0 )); then
   usage
   exit 2
@@ -1468,7 +1883,7 @@ done
   || { alert "OCR PDF: missing Python module" "$PY needs Pillow and PyMuPDF:  $PY -m pip install pillow pymupdf"; exit 1; }
 "$PY" -c 'import fontTools' 2>/dev/null \
   || log "WARNING: fonttools is not installed in the Kraken venv; the text font stays larger. Re-run ocr-pdf-setup."
-if [[ "$MODE" == (graywhite|stgray) ]]; then
+if [[ "$MODE" == (gray|graywhite|stgray) ]]; then
   "$PY" -c 'import numpy' 2>/dev/null \
     || { alert "OCR PDF: missing Python module" "$PY needs numpy for MODE=graywhite. It ships in the Kraken venv."; exit 1; }
 fi
@@ -1513,6 +1928,14 @@ if (( ${#pdfs} )); then
     [[ "$(with_timeout 120 "$PY" "$WORK/textcheck.py" "$f" 2>>"$LOG")" == BORN_DIGITAL* ]] && (( ntext++ ))
   done
   rm -rf "$WORK"; unset WORK
+  OCR_MODE=$(pick_mode "${#pdfs} PDFs (${pdfs[1]:t}, ...)")
+  [[ "$OCR_MODE" == CANCEL ]] && { log "batch cancelled at mode picker"; exit 0; }
+  [[ -n "$OCR_MODE" ]] || OCR_MODE=auto
+  export OCR_MODE
+  MODE_REQUESTED="$OCR_MODE"
+  MODE="$OCR_MODE"
+  apply_mode_defaults
+  export MODE MODE_REQUESTED
   OCR_LANGS=$(pick_langs "${#pdfs} PDFs (${pdfs[1]:t}, ...)")
   [[ "$OCR_LANGS" == CANCEL ]] && { log "batch cancelled at language picker"; exit 0; }
   [[ -n "$OCR_LANGS" ]] || OCR_LANGS=lat
@@ -1633,7 +2056,7 @@ title="OCR PDF"; (( ${BATCH:-0} )) && title="OCR PDF: batch finished"
 log "SUMMARY: $summary"
 print -r -- "$summary"
 if (( nflag )); then alert "OCR PDF: check the output" "$summary See $LOG"
-elif (( failures && BATCH )); then alert "$title" "$summary Failed: ${(j:, :)failed_names}. See $LOG"
+elif (( failures && ${BATCH:-0} )); then alert "$title" "$summary Failed: ${(j:, :)failed_names}. See $LOG"
 else notify "$summary" "${title#OCR PDF: }"; fi
 BATCH=0
 # With UI on, errors were already shown in an alert; exit 0 so Automator does

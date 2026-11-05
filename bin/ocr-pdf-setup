@@ -11,7 +11,7 @@ setopt pipefail nounset extendedglob nullglob
 SELF=${0:A}
 BIN_DIR=${SELF:h}
 SHARE=${BIN_DIR:h}/share/ocr-pdf
-VERSION=0.2.7
+VERSION=0.2.15
 if [[ -r "$SHARE/VERSION" ]]; then
   VERSION=$(<"$SHARE/VERSION")
   VERSION=${VERSION//[[:space:]]/}
@@ -281,14 +281,14 @@ raw = raw.replace(old, bin_path.encode(), 1)
 open(wflow, "wb").write(raw)
 params = plistlib.loads(raw)["actions"][0]["action"]["ActionParameters"]
 cmd = params["COMMAND_STRING"]
-if not cmd.startswith("MODE=spectre "):
-    raise SystemExit("MODE=spectre is missing from the Quick Action")
+if not cmd.startswith("MODE=auto "):
+    raise SystemExit("MODE=auto is missing from the Quick Action")
 if bin_path not in cmd or '"$@"' not in cmd:
     raise SystemExit("Quick Action command line is incomplete")
 if params.get("shell") != "/bin/zsh" or params.get("inputMethod") != 1:
     raise SystemExit("Quick Action shell settings changed")
 PY
-log "Quick Action installed. It runs: MODE=spectre \"$bin_path\" \"\$@\""
+log "Quick Action installed. It runs: MODE=auto \"$bin_path\" \"\$@\""
 
 upd=$(stable_cmd ocr-pdf-update) || die "cannot find ocr-pdf-update"
 agent_dest="$HOME/Library/LaunchAgents/local.kraken.update.plist"

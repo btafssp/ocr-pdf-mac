@@ -59,7 +59,7 @@
 				<key>ActionParameters</key>
 				<dict>
 					<key>COMMAND_STRING</key>
-					<string>MODE=spectre "/opt/homebrew/bin/ocr-pdf" "$@"</string>
+					<string>MODE=auto "/opt/homebrew/bin/ocr-pdf" "$@"</string>
 					<key>CheckedForUserDefaultShell</key>
 					<true/>
 					<key>inputMethod</key>
