@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.16
+
+- After a successful in-place replace, run `/usr/bin/chflags nohidden` on the
+  OCR'd PDF so Finder will show it.
+- Write the sibling work file as `name.ocr-tmp.pdf` instead of a leading-dot
+  name. macOS marks dotfiles hidden, and `mv` was keeping that flag, so the
+  finished file disappeared from Finder (seen on an iCloud Preview folder).
+
 ## 0.2.15
 
 - Latin → English now uses on-device Apple `/usr/bin/fm respond --model system`,

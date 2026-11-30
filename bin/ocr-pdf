@@ -127,7 +127,7 @@ SELF="${0:A}"
 LOG="$HOME/Library/Logs/pdf_inbox_pipeline.log"
 STATE_DIR="$HOME/Library/Application Support/pdf_inbox_pipeline"
 # Keep this fallback in step with share/ocr-pdf/VERSION.
-VERSION=0.2.15
+VERSION=0.2.16
 _verfile="${SELF:h:h}/share/ocr-pdf/VERSION"
 if [[ -r $_verfile ]]; then
   VERSION=$(<"$_verfile")
@@ -1688,9 +1688,11 @@ process_one() {
   local langs; langs=$(pick_langs "$BASE")
   [[ "$langs" == CANCEL ]] && { log "cancelled at language picker"; return 0; }
   [[ -n "$langs" ]] || langs=lat
-  # Written to a hidden temp file in the same folder; the main loop then puts
+  # Written to a sibling temp file in the same folder; the main loop then puts
   # it at the original path, so the file name never changes (Zotero links).
-  local out="${pdf:h}/.${pdf:t:r}.ocr-tmp.pdf"
+  # Do not use a leading-dot name: macOS sets UF_HIDDEN on dotfiles, and mv
+  # keeps that flag, so Finder hides the finished PDF.
+  local out="${pdf:h}/${pdf:t:r}.ocr-tmp.pdf"
   log "languages: $langs"
   if [[ -n "$auto_chose" ]]; then
     notify "Starting: $sheets page(s), Auto→$auto_chose, languages $langs" "$BASE"
@@ -2007,9 +2009,11 @@ replace_original() {   # replace_original input.pdf tempoutput.pdf
     [[ ! -e "$in" ]] && keep=trashed
   fi
   if [[ ! -e "$in" ]] && /bin/mv -n "$tmp" "$in"; then
+    /usr/bin/chflags nohidden "$in"
     log "replaced in place: $in"; return 0
   fi
   local alt="${in:r}_ocr.pdf"; /bin/mv -f "$tmp" "$alt"
+  /usr/bin/chflags nohidden "$alt"
   log "original could not be moved; OCR'd copy saved as ${alt:t}"; return 1
 }
 
