@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.17
+
+- Monthly updater smoke test looks for the in-place output `smoketest.pdf`
+  (the pipeline no longer writes `smoketest_lat.pdf`), so a successful
+  OCR is no longer reported as a failure.
+- Rollback of a failed Kraken upgrade now uses `pip install --no-deps -r`
+  (as the venv rebuild path already does), so kraken 7.1.1 can be
+  reinstalled next to scipy 1.16.3.
+
 ## 0.2.16
 
 - After a successful in-place replace, run `/usr/bin/chflags nohidden` on the
