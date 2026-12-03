@@ -20,7 +20,7 @@
 #   4. Smoke test: build a one-page image-only PDF of public-domain text and
 #      run ocr-pdf headless (NO_UI=1 OCR_LANGS=lat MODE=spectre). Check that
 #      real text comes out. No scanned book is used.
-#   5. On failure: roll back to the snapshot (pip install -r, remove extras),
+#   5. On failure: roll back to the snapshot (pip install --no-deps -r, remove extras),
 #      re-test, and post a macOS notification.
 #
 # Schedule: 1st of the month, 4:47 AM (after a daily 4:00 AM brew upgrade).
@@ -190,7 +190,8 @@ smoke_test() {
       PATH=/usr/bin:/bin NO_UI=1 OCR_LANGS=lat MODE=spectre KRAKEN_VENV="$VENV" \
       /bin/zsh "$PIPELINE" "$d/smoketest.pdf" </dev/null >"$WORK/smoke.log" 2>&1
   rc=$?
-  out="$d/smoketest_lat.pdf"
+  # Pipeline replaces the input in place (d277383); it no longer writes *_lat.pdf.
+  out="$d/smoketest.pdf"
   if (( rc != 0 )) || [[ ! -s "$out" ]]; then
     log "smoke test FAILED (pipeline rc=$rc). Pipeline output:"; sed 's/^/    /' "$WORK/smoke.log"
     return 1
@@ -211,7 +212,9 @@ PYEOF
 rollback() {
   local snap=$1 extras
   log "rolling back to $snap"
-  pip install -q -r "$snap" || { log "ERROR: pip install -r snapshot failed"; return 1; }
+  # A freeze lists every package. The resolver rejects kraken 7.1.1 with
+  # scipy 1.16.3, so install the file as written, like rebuild_venv.
+  pip install -q --no-deps -r "$snap" || { log "ERROR: pip install --no-deps -r snapshot failed"; return 1; }
   # remove packages the failed upgrade added
   extras=( ${(f)"$("$PY" -m pip freeze --exclude-editable | sed 's/[=@ ].*//' | tr 'A-Z_' 'a-z-' | sort \
           | comm -23 - <(sed '/^#/d; s/[=@ ].*//' "$snap" | tr 'A-Z_' 'a-z-' | sort))"} )
