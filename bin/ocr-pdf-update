@@ -34,11 +34,9 @@ export PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_NO_INPUT=1
 
 # Top-level only. Inside a function, zsh sets $0 to the function name.
 SHARE="${0:A:h:h}/share/ocr-pdf"
-VERSION=0.2.17
-if [[ -r "$SHARE/VERSION" ]]; then
-  VERSION=$(<"$SHARE/VERSION")
-  VERSION=${VERSION//[[:space:]]/}
-fi
+VERSION=unknown
+[[ -r "$SHARE/VERSION" ]] && VERSION=$(<"$SHARE/VERSION")
+VERSION=${VERSION//[[:space:]]/}
 if [[ -n ${OCR_PDF_BIN:-} ]]; then
   PIPELINE=$OCR_PDF_BIN
 elif [[ -x ${0:A:h}/ocr-pdf ]]; then

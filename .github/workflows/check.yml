@@ -1,0 +1,23 @@
+name: check
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  scripts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get install -y -qq zsh
+      - name: zsh syntax
+        run: for f in bin/*; do zsh -n "$f"; done
+      - name: one version source
+        run: tools/check-version.sh
+      - name: --version reads share/ocr-pdf/VERSION
+        run: |
+          want=$(cat share/ocr-pdf/VERSION)
+          for f in ocr-pdf ocr-pdf-setup ocr-pdf-update; do
+            got=$(zsh "bin/$f" --version)
+            echo "$got"
+            [ "$got" = "$f $want" ] || { echo "error: bin/$f --version says '$got', want '$f $want'" >&2; exit 1; }
+          done
