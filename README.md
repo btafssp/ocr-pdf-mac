@@ -19,7 +19,7 @@ ocr-pdf-setup
 
 The first setup downloads PyTorch into that virtualenv, so it needs a network connection and a few gigabytes of disk.
 
-The formula lives in the tap [btafssp/homebrew-tap](https://github.com/btafssp/homebrew-tap) as `Formula/ocr-pdf.rb`. Daily `brew upgrade` picks up new releases. [packaging/homebrew/ocr-pdf.rb](packaging/homebrew/ocr-pdf.rb) is the copy kept in this repository.
+The formula lives in the tap [btafssp/homebrew-tap](https://github.com/btafssp/homebrew-tap) as `Formula/ocr-pdf.rb`. Daily `brew upgrade` picks up new releases.
 
 ## Use
 
@@ -122,11 +122,9 @@ Ghostscript and unpaper do the page image. `graywhite` does not use unpaper. The
 
 To release a new version:
 
-1. Tag `vX.Y.Z` and publish the GitHub release. The formula URL is the tag archive `vX.Y.Z.tar.gz`.
-2. Set `sha256` in `packaging/homebrew/ocr-pdf.rb` from `shasum -a 256` of that tarball.
-3. Copy the formula to `btafssp/homebrew-tap` as `Formula/ocr-pdf.rb`.
-
-Keep `share/ocr-pdf/VERSION` and the version fallback in the scripts the same. Update the formula URL and sha256 when you tag the release.
+1. Set the new version in `share/ocr-pdf/VERSION` (the only place it lives; the scripts read it) and add a `CHANGELOG.md` entry.
+2. Tag `vX.Y.Z` and publish the GitHub release. The formula URL is the tag archive `vX.Y.Z.tar.gz`.
+3. In `btafssp/homebrew-tap`, update `url` and `sha256` (from `shasum -a 256` of that tarball) in `Formula/ocr-pdf.rb`. The tap is the only copy of the formula.
 
 ## English translation and abstract (0.2.15)
 

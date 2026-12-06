@@ -126,14 +126,9 @@ export LC_ALL="${LC_ALL:-en_US.UTF-8}"
 SELF="${0:A}"
 LOG="$HOME/Library/Logs/pdf_inbox_pipeline.log"
 STATE_DIR="$HOME/Library/Application Support/pdf_inbox_pipeline"
-# Keep this fallback in step with share/ocr-pdf/VERSION.
-VERSION=0.2.17
-_verfile="${SELF:h:h}/share/ocr-pdf/VERSION"
-if [[ -r $_verfile ]]; then
-  VERSION=$(<"$_verfile")
-  VERSION=${VERSION//[[:space:]]/}
-fi
-unset _verfile
+VERSION=unknown
+[[ -r "${SELF:h:h}/share/ocr-pdf/VERSION" ]] && VERSION=$(<"${SELF:h:h}/share/ocr-pdf/VERSION")
+VERSION=${VERSION//[[:space:]]/}
 
 # Absolute tool paths. The Homebrew prefix is tried first, then PATH.
 resolve_tool() {
